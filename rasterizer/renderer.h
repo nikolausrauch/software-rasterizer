@@ -163,26 +163,71 @@ private:
     template<typename Vertex, typename Varying, typename Uniforms, typename... Targets>
     void draw_triangle(const Varying& v_0, const Varying& v_1, const Varying& v_2, const Program<Vertex, Varying, Uniforms, Framebuffer<Targets...>>& program, Framebuffer<Targets...>& fb, const Options& options)
     {
-        if(options.culling)
-        {
-            auto normal = cross(Vec3(v_1.position) - Vec3(v_0.position), Vec3(v_2.position) - Vec3(v_0.position));
-            if(normal.z < 0.0f) return;
-        }
+        const Vec2 a(v_0.position);
+        const Vec2 e0 = Vec2(v_1.position) - a;
+        const Vec2 e1 = Vec2(v_2.position) - a;
+        const float D = e0.x * e1.y - e1.x * e0.y;
+
+        if(options.culling && D < 0.0f) return;
+        if(D == 0.0f) return;
 
         Recti bbox(v_0.position, v_1.position, v_2.position);
         bbox.clamp(options.viewport, 0, -1);
 
-        for(int x = bbox.min.x; x <= bbox.max.x; x++)
+        if(bbox.min.x > bbox.max.x || bbox.min.y > bbox.max.y) return;
+
+        const float sign = (D > 0.0f) ? 1.0f : -1.0f;
+        const float sD = D * sign;
+        const float inv_sD = 1.0f / sD;
+        const float se0x = e0.x * sign;
+        const float se0y = e0.y * sign;
+        const float se1x = e1.x * sign;
+        const float se1y = e1.y * sign;
+
+        const float z0 = v_0.position.z;
+        const float z1 = v_1.position.z;
+        const float z2 = v_2.position.z;
+        const float w0 = v_0.position.w;
+        const float w1 = v_1.position.w;
+        const float w2 = v_2.position.w;
+
+        for(int y = bbox.min.y; y <= bbox.max.y; y++)
         {
-            for(int y = bbox.min.y; y <= bbox.max.y; y++)
+            const float py = (y + 0.5f) - a.y;
+            const float ev_y = se1x * py;
+            const float ew_y = se0x * py;
+
+            Depth* depth_row = nullptr;
+            if constexpr (Framebuffer<Targets...>::has_depth)
             {
-                Vec2 fragCoord = Vec2(x + 0.5f, y + 0.5f);
-                auto bc = barycentric(Vec2(v_0.position), Vec2(v_1.position), Vec2(v_2.position), fragCoord);
-                if(bc.x < 0 || bc.y < 0 || bc.z < 0 || std::isnan(bc.x)) continue;
+                auto& depth_tex = fb.depth();
+                assert(y >= 0 && y < depth_tex.height());
+                assert(bbox.min.x >= 0 && bbox.max.x < depth_tex.width());
+                depth_row = depth_tex.ptr() + y * depth_tex.width();
+            }
+
+            RGBA8* color_row = nullptr;
+            if constexpr (std::is_same_v<Framebuffer<Targets...>, DefaultFramebuffer>)
+            {
+                auto& color_tex = fb.color();
+                assert(y >= 0 && y < color_tex.height());
+                assert(bbox.min.x >= 0 && bbox.max.x < color_tex.width());
+                color_row = color_tex.ptr() + y * color_tex.width();
+            }
+
+            for(int x = bbox.min.x; x <= bbox.max.x; x++)
+            {
+                const float px = (x + 0.5f) - a.x;
+                const float ev = px * se1y - ev_y;
+                const float ew = ew_y - px * se0y;
+                if(ev < 0.0f || ew < 0.0f || ev + ew > sD || std::isnan(ev)) continue;
+
+                const float bc_y = ev * inv_sD;
+                const float bc_z = ew * inv_sD;
+                const float bc_x = 1.0f - bc_y - bc_z;
 
                 /* linear interpolate in screen space */
-                float w = bc.x * v_0.position.w + bc.y * v_1.position.w + bc.z * v_2.position.w;
-                float z = bc.x * v_0.position.z + bc.y * v_1.position.z + bc.z * v_2.position.z;
+                float z = bc_x * z0 + bc_y * z1 + bc_z * z2;
                 z = z * 0.5f + 0.5f;
 
                 /* TODO: clipping should happen earlier */
@@ -191,15 +236,16 @@ private:
                 /* early depth test */
                 if constexpr (Framebuffer<Targets...>::has_depth)
                 {
-                    auto& depth = fb.depth()(x, y);
-                    if(z > depth) continue;
-                    depth = z;
+                    if(z > depth_row[x]) continue;
+                    depth_row[x] = z;
                 }
 
                 /* perspective correction of barycentric coordinates */
-                bc.x = 1.0f / w * bc.x * v_0.position.w;
-                bc.y = 1.0f / w * bc.y * v_1.position.w;
-                bc.z = 1.0f / w * bc.z * v_2.position.w;
+                const float pw0 = bc_x * w0;
+                const float pw1 = bc_y * w1;
+                const float pw2 = bc_z * w2;
+                const float inv_w = 1.0f / (pw0 + pw1 + pw2);
+                const Vec3 bc(pw0 * inv_w, pw1 * inv_w, pw2 * inv_w);
 
                 /* interpolate fragment data */
                 Varying inter;
@@ -211,7 +257,7 @@ private:
                     Vec4 fragColor(0, 0, 0, 0);
                     program.m_fragShader(program.m_uniforms, inter, fragColor);
 
-                    fb.color()(x, y) = RGBA8( max( min(fragColor, 1.0), 0.0) * 255 );
+                    color_row[x] = RGBA8( max( min(fragColor, 1.0), 0.0) * 255 );
                 }
                 else
                 {
